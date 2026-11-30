@@ -21,7 +21,7 @@ from discord import app_commands
 
 # ================= CONFIG =================
 
-TOKEN = "BOT_TOKEN_HERE"
+TOKEN = os.getenv("DISCORD_TOKEN")
 OWNER_ID = 1554111825329659996
 VERSION = "6.0"
 PURPLE = discord.Color.from_rgb(120, 65, 220)

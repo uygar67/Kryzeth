@@ -1,5 +1,5 @@
 """
-KRYZETH SYSTEM V5.4 | ADVANCED EDITION
+KRYZETH SYSTEM V6.0 | ULTIMATE EDITION
 Python 3.10+ | discord.py 2.4+
 Kurulum: pip install -U discord.py
 """
@@ -21,17 +21,22 @@ from discord import app_commands
 
 # ================= CONFIG =================
 
-TOKEN = "BOT_TOKEN_HERE"  #change bot token
+TOKEN = "BOT_TOKEN_HERE"
 OWNER_ID = 1554111825329659996
-VERSION = "5.4"
+VERSION = "6.0"
 PURPLE = discord.Color.from_rgb(120, 65, 220)
+GOLD = discord.Color.from_rgb(245, 190, 50)
+GREEN = discord.Color.from_rgb(45, 200, 110)
+RED = discord.Color.from_rgb(220, 60, 60)
 DB_PATH = "kryzeth.db"
 MAINTENANCE_MODE = False
+CURRENCY = "KRY"
 
-# Anti-spam ayarları
+# Anti-spam & XP ayarları
 SPAM_LIMIT = 6
 SPAM_WINDOW = 8
 SPAM_TIMEOUT_MINUTES = 2
+XP_COOLDOWN = 20
 
 logging.basicConfig(
     level=logging.INFO,
@@ -66,7 +71,8 @@ CREATE TABLE IF NOT EXISTS settings (
     guild_id INTEGER PRIMARY KEY,
     log_channel_id INTEGER,
     welcome_channel_id INTEGER,
-    welcome_message TEXT
+    welcome_message TEXT,
+    autorole_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS guard_settings (
     guild_id INTEGER PRIMARY KEY,
@@ -88,8 +94,35 @@ CREATE TABLE IF NOT EXISTS tickets (
     opener_id INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS economy (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    balance INTEGER NOT NULL DEFAULT 0,
+    last_daily TEXT,
+    last_work TEXT,
+    PRIMARY KEY(guild_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS levels (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    xp INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(guild_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS role_panels (
+    message_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL
+);
 """)
 db.commit()
+
+# Mevcut veritabanı yükseltmesi (V5.4'ten geçiyorsan hata vermemesi için)
+try:
+    db.execute("ALTER TABLE settings ADD COLUMN autorole_id INTEGER")
+    db.commit()
+except sqlite3.OperationalError:
+    pass
 
 
 def utcnow():
@@ -130,12 +163,12 @@ async def get_log_channel(guild):
     return guild.get_channel(row["log_channel_id"])
 
 
-async def log_action(guild, title, description):
+async def log_action(guild, title, description, color=PURPLE):
     channel = await get_log_channel(guild)
     if channel:
         try:
             await channel.send(
-                embed=make_embed(title, description),
+                embed=make_embed(title, description, color=color),
                 allowed_mentions=discord.AllowedMentions.none()
             )
         except discord.HTTPException:
@@ -166,6 +199,7 @@ intents.members = True
 intents.message_content = True
 
 message_cache = defaultdict(lambda: deque())
+xp_cooldowns = {}
 
 
 class KryzethBot(commands.Bot):
@@ -173,8 +207,9 @@ class KryzethBot(commands.Bot):
         await self.tree.sync()
         self.add_view(TicketPanelView())
         self.add_view(TicketControlView())
+        self.add_view(RolePanelView())
         reminder_worker.start()
-        logger.info("Slash komutları senkronize edildi.")
+        logger.info("Slash komutları ve kalıcı görünümler senkronize edildi.")
 
     async def on_ready(self):
         logger.info(
@@ -184,7 +219,7 @@ class KryzethBot(commands.Bot):
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.watching,
-                name="sahibim @veyronssx"
+                name="sahibim @veyronssx • V6.0"
             )
         )
 
@@ -198,7 +233,7 @@ bot = KryzethBot(
 
 async def global_check(interaction):
     if MAINTENANCE_MODE and interaction.user.id != OWNER_ID:
-        await respond(interaction, "Kryzeth bakım modunda.", ephemeral=True)
+        await respond(interaction, "Kryzeth şu anda bakım modunda.", ephemeral=True)
         return False
     return True
 
@@ -206,7 +241,41 @@ async def global_check(interaction):
 bot.tree.interaction_check = global_check
 
 
-# ================= GUARD =================
+# ================= MESSAGE LOGS (DELETE / EDIT) =================
+
+@bot.event
+async def on_message_delete(message):
+    if message.author.bot or not message.guild or not message.content:
+        return
+    content = discord.utils.escape_markdown(message.content[:1000])
+    await log_action(
+        message.guild,
+        "MESAJ SİLİNDİ",
+        f"**Kullanıcı:** {message.author.mention} (`{message.author.id}`)\n"
+        f"**Kanal:** {message.channel.mention}\n"
+        f"**İçerik:** {content}",
+        color=RED
+    )
+
+
+@bot.event
+async def on_message_edit(before, after):
+    if before.author.bot or not before.guild or before.content == after.content:
+        return
+    old_c = discord.utils.escape_markdown(before.content[:500])
+    new_c = discord.utils.escape_markdown(after.content[:500])
+    await log_action(
+        before.guild,
+        "MESAJ DÜZENLENDİ",
+        f"**Kullanıcı:** {before.author.mention}\n"
+        f"**Kanal:** {before.channel.mention}\n"
+        f"**Eski:** {old_c}\n"
+        f"**Yeni:** {new_c}",
+        color=GOLD
+    )
+
+
+# ================= GUARD & AUTOROLE & WELCOME =================
 
 async def guard_check(member):
     guild = member.guild
@@ -237,7 +306,8 @@ async def guard_check(member):
     if inviter is None:
         await log_action(
             guild, "GUARD WARNING",
-            f"Yeni bot: {member} (`{member.id}`). Davet eden doğrulanamadı."
+            f"Yeni bot: {member} (`{member.id}`). Davet eden doğrulanamadı.",
+            color=GOLD
         )
         return
 
@@ -249,7 +319,8 @@ async def guard_check(member):
     if inviter.id in (guild.owner_id, OWNER_ID) or trusted:
         await log_action(
             guild, "GUARD APPROVED",
-            f"{member} botunu {inviter} ekledi. İşlem izinli."
+            f"{member} botunu {inviter} ekledi. İşlem izinli.",
+            color=GREEN
         )
         return
 
@@ -264,8 +335,8 @@ async def guard_check(member):
         guild, "GUARD SECURITY ALERT",
         f"**Bot:** {member} (`{member.id}`)\n"
         f"**Ekleyen:** {inviter} (`{inviter.id}`)\n"
-        f"**Bot çıkarıldı:** {'Evet' if removed else 'Hayır'}\n"
-        "Davet eden kullanıcıya otomatik ceza uygulanmadı; yetkili incelemesi gerekli."
+        f"**Bot çıkarıldı:** {'Evet' if removed else 'Hayır'}",
+        color=RED
     )
 
 
@@ -273,25 +344,40 @@ async def guard_check(member):
 async def on_member_join(member):
     if member.bot:
         await guard_check(member)
-    else:
-        row = db.execute(
-            "SELECT welcome_channel_id, welcome_message FROM settings WHERE guild_id=?",
-            (member.guild.id,)
-        ).fetchone()
-        if row and row["welcome_channel_id"]:
-            channel = member.guild.get_channel(row["welcome_channel_id"])
-            if channel:
-                template = row["welcome_message"] or "Hoş geldin {user}! Sunucuda {count}. üyesin."
-                message = template.replace("{user}", member.mention)
-                message = message.replace("{server}", member.guild.name)
-                message = message.replace("{count}", str(member.guild.member_count or 0))
-                try:
-                    await channel.send(
-                        message,
-                        allowed_mentions=discord.AllowedMentions(users=True)
-                    )
-                except discord.HTTPException:
-                    logger.exception("Hoş geldin mesajı gönderilemedi")
+        return
+
+    row = db.execute(
+        "SELECT welcome_channel_id, welcome_message, autorole_id FROM settings WHERE guild_id=?",
+        (member.guild.id,)
+    ).fetchone()
+
+    if not row:
+        return
+
+    # Oto-rol atama
+    if row["autorole_id"]:
+        role = member.guild.get_role(row["autorole_id"])
+        if role and member.guild.me and role < member.guild.me.top_role:
+            try:
+                await member.add_roles(role, reason="Kryzeth Oto-Rol")
+            except discord.HTTPException:
+                logger.exception("Oto-rol verilemedi")
+
+    # Hoş geldin mesajı
+    if row["welcome_channel_id"]:
+        channel = member.guild.get_channel(row["welcome_channel_id"])
+        if channel:
+            template = row["welcome_message"] or "Hoş geldin {user}! Sunucuda {count}. üyesin."
+            message = template.replace("{user}", member.mention)
+            message = message.replace("{server}", member.guild.name)
+            message = message.replace("{count}", str(member.guild.member_count or 0))
+            try:
+                await channel.send(
+                    message,
+                    allowed_mentions=discord.AllowedMentions(users=True)
+                )
+            except discord.HTTPException:
+                logger.exception("Hoş geldin mesajı gönderilemedi")
 
 
 @bot.tree.command(name="guard", description="Guard sistemini açar veya kapatır.")
@@ -330,9 +416,55 @@ async def guardcikar(interaction, member: discord.Member):
     await respond(interaction, f"🗑️ {member.mention} güvenilir listeden çıkarıldı.", ephemeral=True)
 
 
-# ================= ANTI-SPAM / ANTI-LINK =================
+# ================= ANTI-SPAM / ANTI-LINK / XP SYSTEM =================
 
 URL_PATTERN = re.compile(r"(https?://|www\.|discord\.gg/)", re.IGNORECASE)
+
+
+async def add_xp(message):
+    now = dt.datetime.now().timestamp()
+    key = (message.guild.id, message.author.id)
+    if now - xp_cooldowns.get(key, 0) < XP_COOLDOWN:
+        return
+    xp_cooldowns[key] = now
+
+    gain = random.randint(15, 25)
+    row = db.execute(
+        "SELECT xp, level FROM levels WHERE guild_id=? AND user_id=?",
+        key
+    ).fetchone()
+
+    if not row:
+        db.execute("INSERT INTO levels VALUES(?,?,?,1)", (message.guild.id, message.author.id, gain))
+        db.commit()
+        return
+
+    new_xp = row["xp"] + gain
+    cur_level = row["level"]
+    needed_xp = cur_level * 100
+
+    if new_xp >= needed_xp:
+        new_level = cur_level + 1
+        new_xp -= needed_xp
+        db.execute(
+            "UPDATE levels SET xp=?, level=? WHERE guild_id=? AND user_id=?",
+            (new_xp, new_level, message.guild.id, message.author.id)
+        )
+        db.commit()
+        try:
+            await message.channel.send(
+                f"🎉 Tebrikler {message.author.mention}! **Seviye {new_level}** oldun!",
+                delete_after=8,
+                allowed_mentions=discord.AllowedMentions(users=True)
+            )
+        except discord.HTTPException:
+            pass
+    else:
+        db.execute(
+            "UPDATE levels SET xp=? WHERE guild_id=? AND user_id=?",
+            (new_xp, message.guild.id, message.author.id)
+        )
+        db.commit()
 
 
 @bot.event
@@ -346,7 +478,6 @@ async def on_message(message):
     ).fetchone()
 
     if row:
-        # Yönetici ve sunucu sahibi koruma filtresinden muaf.
         protected = message.author.guild_permissions.administrator or message.author.id == message.guild.owner_id
 
         if not protected and row["anti_link"] and URL_PATTERN.search(message.content):
@@ -357,7 +488,7 @@ async def on_message(message):
                     delete_after=5,
                     allowed_mentions=discord.AllowedMentions(users=True)
                 )
-                await log_action(message.guild, "ANTI-LINK", f"{message.author} bağlantı mesajı kaldırıldı.")
+                await log_action(message.guild, "ANTI-LINK", f"{message.author} bağlantı mesajı kaldırıldı.", color=GOLD)
             except discord.HTTPException:
                 pass
             return
@@ -378,7 +509,8 @@ async def on_message(message):
                     )
                     await log_action(
                         message.guild, "ANTI-SPAM",
-                        f"{message.author} otomatik olarak {SPAM_TIMEOUT_MINUTES} dakika susturuldu."
+                        f"{message.author} otomatik olarak {SPAM_TIMEOUT_MINUTES} dakika susturuldu.",
+                        color=RED
                     )
                     await message.channel.send(
                         f"🛡️ {message.author.mention} spam nedeniyle geçici olarak susturuldu.",
@@ -389,6 +521,7 @@ async def on_message(message):
                     logger.exception("Anti-spam timeout uygulanamadı")
                 return
 
+    await add_xp(message)
     await bot.process_commands(message)
 
 
@@ -416,6 +549,243 @@ async def antispam(interaction, durum: bool):
 async def antilink(interaction, durum: bool):
     await set_protection(interaction.guild.id, "anti_link", durum)
     await respond(interaction, f"🔗 Anti-link: **{'AÇIK' if durum else 'KAPALI'}**", ephemeral=True)
+
+
+# ================= LEVEL SYSTEM COMMANDS =================
+
+@bot.tree.command(name="seviye", description="Kendi seviyeni veya başka bir üyenin seviyesini gösterir.")
+@app_commands.guild_only()
+async def seviye(interaction, member: Optional[discord.Member] = None):
+    m = member or interaction.user
+    row = db.execute(
+        "SELECT xp, level FROM levels WHERE guild_id=? AND user_id=?",
+        (interaction.guild.id, m.id)
+    ).fetchone()
+    xp = row["xp"] if row else 0
+    lvl = row["level"] if row else 1
+    needed = lvl * 100
+    bar_filled = int((xp / needed) * 10)
+    bar = "🟣" * bar_filled + "⚫" * (10 - bar_filled)
+
+    desc = (
+        f"**Üye:** {m.mention}\n"
+        f"**Seviye:** `{lvl}`\n"
+        f"**XP:** `{xp} / {needed}`\n"
+        f"{bar}"
+    )
+    await respond(interaction, embed=make_embed("SEVİYE KARTI", desc))
+
+
+@bot.tree.command(name="siralama", description="Sunucudaki en yüksek seviyeli 10 üyeyi listeler.")
+@app_commands.guild_only()
+async def siralama(interaction):
+    rows = db.execute(
+        "SELECT user_id, level, xp FROM levels WHERE guild_id=? ORDER BY level DESC, xp DESC LIMIT 10",
+        (interaction.guild.id,)
+    ).fetchall()
+    if not rows:
+        return await respond(interaction, "Henüz seviye verisi yok.", ephemeral=True)
+    lines = [
+        f"**#{i+1}** <@{r['user_id']}> • Seviye **{r['level']}** (`{r['xp']} XP`)"
+        for i, r in enumerate(rows)
+    ]
+    await respond(interaction, embed=make_embed("SEVİYE LİDERLİK TABLOSU", "\n".join(lines)))
+
+
+# ================= ECONOMY SYSTEM =================
+
+def get_balance(guild_id, user_id):
+    db.execute("INSERT OR IGNORE INTO economy(guild_id, user_id, balance) VALUES(?,?,0)", (guild_id, user_id))
+    db.commit()
+    return db.execute("SELECT * FROM economy WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone()
+
+
+@bot.tree.command(name="bakiye", description="Cüzdanındaki bakiyeyi gösterir.")
+@app_commands.guild_only()
+async def bakiye(interaction, member: Optional[discord.Member] = None):
+    m = member or interaction.user
+    row = get_balance(interaction.guild.id, m.id)
+    await respond(
+        interaction,
+        embed=make_embed("CÜZDAN", f"**Üye:** {m.mention}\n**Bakiye:** `{row['balance']:,} {CURRENCY}`", color=GOLD)
+    )
+
+
+@bot.tree.command(name="gunluk", description="24 saatte bir günlük ödülünü alırsın.")
+@app_commands.guild_only()
+async def gunluk(interaction):
+    row = get_balance(interaction.guild.id, interaction.user.id)
+    now = utcnow()
+    if row["last_daily"]:
+        last = dt.datetime.fromisoformat(row["last_daily"])
+        diff = (now - last).total_seconds()
+        if diff < 86400:
+            rem = int(86400 - diff)
+            hours, minutes = divmod(rem // 60, 60)
+            return await respond(interaction, f"⏳ Günlük ödülünü zaten aldın. **{hours} saat {minutes} dakika** sonra tekrar dene.", ephemeral=True)
+
+    reward = random.randint(250, 500)
+    db.execute(
+        "UPDATE economy SET balance=balance+?, last_daily=? WHERE guild_id=? AND user_id=?",
+        (reward, now.isoformat(), interaction.guild.id, interaction.user.id)
+    )
+    db.commit()
+    await respond(interaction, embed=make_embed("GÜNLÜK ÖDÜL", f"💰 Cüzdanına **{reward} {CURRENCY}** eklendi!", color=GREEN))
+
+
+@bot.tree.command(name="calis", description="Saatlik çalışarak para kazanırsın.")
+@app_commands.guild_only()
+async def calis(interaction):
+    row = get_balance(interaction.guild.id, interaction.user.id)
+    now = utcnow()
+    if row["last_work"]:
+        last = dt.datetime.fromisoformat(row["last_work"])
+        diff = (now - last).total_seconds()
+        if diff < 3600:
+            mins = int((3600 - diff) // 60) + 1
+            return await respond(interaction, f"⏳ Dinlenmen gerekiyor. **{mins} dakika** sonra tekrar çalışabilirsin.", ephemeral=True)
+
+    jobs = [
+        "Sunucu güvenliğini sağladın ve",
+        "Kod yazarak bir hata ayıkladın ve",
+        "Kripto madenciliği yaptın ve",
+        "Ticaret kervanına eşlik ettin ve"
+    ]
+    earned = random.randint(80, 200)
+    db.execute(
+        "UPDATE economy SET balance=balance+?, last_work=? WHERE guild_id=? AND user_id=?",
+        (earned, now.isoformat(), interaction.guild.id, interaction.user.id)
+    )
+    db.commit()
+    await respond(interaction, embed=make_embed("ÇALIŞMA SONUCU", f"💼 {random.choice(jobs)} **{earned} {CURRENCY}** kazandın!", color=GREEN))
+
+
+@bot.tree.command(name="gonder", description="Başka bir üyeye para transfer edersin.")
+@app_commands.guild_only()
+async def gonder(interaction, member: discord.Member, miktar: app_commands.Range[int, 1, 10_000_000]):
+    if member.bot or member.id == interaction.user.id:
+        return await respond(interaction, "Geçersiz alıcı.", ephemeral=True)
+    sender = get_balance(interaction.guild.id, interaction.user.id)
+    if sender["balance"] < miktar:
+        return await respond(interaction, "Yetersiz bakiye.", ephemeral=True)
+
+    get_balance(interaction.guild.id, member.id)
+    db.execute("UPDATE economy SET balance=balance-? WHERE guild_id=? AND user_id=?", (miktar, interaction.guild.id, interaction.user.id))
+    db.execute("UPDATE economy SET balance=balance+? WHERE guild_id=? AND user_id=?", (miktar, interaction.guild.id, member.id))
+    db.commit()
+    await respond(interaction, embed=make_embed("TRANSFER BAŞARILI", f"💸 {interaction.user.mention} ➡️ {member.mention}\n**Tutar:** `{miktar:,} {CURRENCY}`", color=GREEN))
+
+
+@bot.tree.command(name="zenginler", description="Sunucudaki en zengin 10 üyeyi gösterir.")
+@app_commands.guild_only()
+async def zenginler(interaction):
+    rows = db.execute(
+        "SELECT user_id, balance FROM economy WHERE guild_id=? ORDER BY balance DESC LIMIT 10",
+        (interaction.guild.id,)
+    ).fetchall()
+    if not rows:
+        return await respond(interaction, "Henüz ekonomi kaydı yok.", ephemeral=True)
+    lines = [
+        f"**#{i+1}** <@{r['user_id']}> • `{r['balance']:,} {CURRENCY}`"
+        for i, r in enumerate(rows)
+    ]
+    await respond(interaction, embed=make_embed("EN ZENGİNLER LİSTESİ", "\n".join(lines), color=GOLD))
+
+
+# ================= BUTTON ROLE PANEL =================
+
+class RolePanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Rolü Al / Bırak",
+        style=discord.ButtonStyle.success,
+        emoji="🎭",
+        custom_id="kryzeth:rolepanel:toggle"
+    )
+    async def toggle_role(self, interaction: discord.Interaction, button: discord.ui.Button):
+        row = db.execute(
+            "SELECT role_id FROM role_panels WHERE message_id=?",
+            (interaction.message.id,)
+        ).fetchone()
+        if not row:
+            return await respond(interaction, "Bu panel veritabanında bulunamadı.", ephemeral=True)
+
+        role = interaction.guild.get_role(row["role_id"])
+        if not role:
+            return await respond(interaction, "Atanacak rol sunucuda bulunamadı.", ephemeral=True)
+
+        try:
+            if role in interaction.user.roles:
+                await interaction.user.remove_roles(role, reason="Kryzeth Rol Paneli")
+                await respond(interaction, f"➖ {role.mention} rolü üzerinizden alındı.", ephemeral=True)
+            else:
+                await interaction.user.add_roles(role, reason="Kryzeth Rol Paneli")
+                await respond(interaction, f"➕ {role.mention} rolü üzerinize verildi.", ephemeral=True)
+        except discord.HTTPException:
+            await respond(interaction, "Rol işlemi başarısız. Botun rol yetkisini kontrol edin.", ephemeral=True)
+
+
+@bot.tree.command(name="rolpanel", description="Butona basınca rol veren bir panel oluşturur.")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.guild_only()
+async def rolpanel(interaction, role: discord.Role, baslik: str = "ROL ALMA PANELİ", aciklama: str = "Aşağıdaki butona tıklayarak rolü alabilir veya bırakabilirsiniz."):
+    if role.is_default() or role.managed or role >= interaction.guild.me.top_role:
+        return await respond(interaction, "Bu rol panel için kullanılamaz.", ephemeral=True)
+
+    await interaction.response.send_message(
+        embed=make_embed(baslik, f"{aciklama}\n\n**Hedef Rol:** {role.mention}"),
+        view=RolePanelView()
+    )
+    msg = await interaction.original_response()
+    db.execute("INSERT INTO role_panels VALUES(?,?,?)", (msg.id, interaction.guild.id, role.id))
+    db.commit()
+
+
+# ================= GIVEAWAY SYSTEM =================
+
+@bot.tree.command(name="cekilis", description="Süreli çekiliş başlatır.")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def cekilis(interaction, dakika: app_commands.Range[int, 1, 10080], odul: str):
+    end_time = utcnow() + dt.timedelta(minutes=dakika)
+    ts = int(end_time.timestamp())
+    embed = make_embed(
+        "🎉 ÇEKİLİŞ BAŞLADI!",
+        f"**Ödül:** {odul}\n"
+        f"**Başlatan:** {interaction.user.mention}\n"
+        f"**Bitiş:** <t:{ts}:R> (<t:{ts}:F>)\n\n"
+        "Katılmak için 🎉 tepkisine tıkla!",
+        color=GOLD
+    )
+    await interaction.response.send_message(embed=embed)
+    msg = await interaction.original_response()
+    await msg.add_reaction("🎉")
+
+    await asyncio.sleep(dakika * 60)
+
+    try:
+        msg = await interaction.channel.fetch_message(msg.id)
+    except discord.HTTPException:
+        return
+
+    reaction = discord.utils.get(msg.reactions, emoji="🎉")
+    users = []
+    if reaction:
+        async for user in reaction.users():
+            if not user.bot:
+                users.append(user)
+
+    if not users:
+        await interaction.channel.send(embed=make_embed("ÇEKİLİŞ SONA ERDİ", f"**Ödül:** {odul}\nYeterli katılım olmadığı için kazanan seçilemedi.", color=RED))
+        return
+
+    winner = random.choice(users)
+    await interaction.channel.send(
+        content=winner.mention,
+        embed=make_embed("🎊 ÇEKİLİŞ KAZANANI!", f"**Ödül:** {odul}\n**Kazanan:** {winner.mention}\nTebrikler!", color=GREEN)
+    )
 
 
 # ================= TICKET SYSTEM =================
@@ -483,7 +853,7 @@ class TicketPanelView(discord.ui.View):
                 allowed_mentions=discord.AllowedMentions(users=True)
             )
             await respond(interaction, f"🎫 Ticket oluşturuldu: {channel.mention}", ephemeral=True)
-            await log_action(guild, "TICKET OPENED", f"{interaction.user} bir ticket açtı: {channel.mention}")
+            await log_action(guild, "TICKET OPENED", f"{interaction.user} bir ticket açtı: {channel.mention}", color=GREEN)
         except discord.HTTPException:
             logger.exception("Ticket oluşturulamadı")
             await respond(interaction, "Ticket oluşturulamadı. Botun kanal yönetme yetkisini kontrol et.", ephemeral=True)
@@ -511,7 +881,7 @@ class TicketControlView(discord.ui.View):
             return await respond(interaction, "Bu ticket'ı kapatma yetkin yok.", ephemeral=True)
 
         await respond(interaction, "🔒 Ticket 5 saniye içinde kapatılacak.", ephemeral=True)
-        await log_action(interaction.guild, "TICKET CLOSED", f"{interaction.channel} • Kapatan: {interaction.user}")
+        await log_action(interaction.guild, "TICKET CLOSED", f"{interaction.channel} • Kapatan: {interaction.user}", color=RED)
         await asyncio.sleep(5)
         db.execute("DELETE FROM tickets WHERE channel_id=?", (interaction.channel_id,))
         db.commit()
@@ -531,7 +901,7 @@ async def ticketpanel(interaction):
     )
 
 
-# ================= WELCOME CONFIG =================
+# ================= WELCOME & AUTOROLE CONFIG =================
 
 @bot.tree.command(name="hosgeldin", description="Hoş geldin kanalını ve mesajını ayarlar.")
 @app_commands.checks.has_permissions(manage_guild=True)
@@ -552,6 +922,26 @@ async def hosgeldin(
     """, (interaction.guild.id, channel.id, mesaj))
     db.commit()
     await respond(interaction, f"👋 Hoş geldin mesajı {channel.mention} kanalına ayarlandı.", ephemeral=True)
+
+
+@bot.tree.command(name="otorol", description="Sunucuya yeni katılanlara verilecek otomatik rolü ayarlar.")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.guild_only()
+async def otorol(interaction, role: Optional[discord.Role] = None):
+    if role and (role.is_default() or role.managed or role >= interaction.guild.me.top_role):
+        return await respond(interaction, "Bu rol oto-rol olarak ayarlanamaz.", ephemeral=True)
+
+    role_id = role.id if role else None
+    db.execute("""
+        INSERT INTO settings(guild_id, autorole_id) VALUES(?,?)
+        ON CONFLICT(guild_id) DO UPDATE SET autorole_id=excluded.autorole_id
+    """, (interaction.guild.id, role_id))
+    db.commit()
+
+    if role:
+        await respond(interaction, f"✅ Oto-rol {role.mention} olarak ayarlandı.", ephemeral=True)
+    else:
+        await respond(interaction, "🗑️ Oto-rol kapatıldı.", ephemeral=True)
 
 
 # ================= REMINDERS =================
@@ -613,9 +1003,27 @@ async def ban(interaction, member: discord.Member, sebep: str = "Belirtilmedi"):
     try:
         await member.ban(reason=sebep, delete_message_seconds=0)
         await respond(interaction, f"🔨 {member} yasaklandı.")
-        await log_action(interaction.guild, "BAN", f"{member} • {sebep}")
+        await log_action(interaction.guild, "BAN", f"{member} • {sebep}", color=RED)
     except discord.HTTPException:
         await respond(interaction, "Ban başarısız.", ephemeral=True)
+
+
+@bot.tree.command(name="unban", description="Kullanıcı ID'si ile yasağı kaldırır.")
+@app_commands.checks.has_permissions(ban_members=True)
+@app_commands.guild_only()
+async def unban(interaction, kullanici_id: str, sebep: str = "Belirtilmedi"):
+    try:
+        uid = int(kullanici_id)
+        user = await bot.fetch_user(uid)
+        await interaction.guild.unban(user, reason=sebep)
+        await respond(interaction, f"🕊️ **{user}** yasağı kaldırıldı.")
+        await log_action(interaction.guild, "UNBAN", f"{user} (`{uid}`) • {sebep}", color=GREEN)
+    except ValueError:
+        await respond(interaction, "Geçerli bir sayısal ID girmelisin.", ephemeral=True)
+    except discord.NotFound:
+        await respond(interaction, "Bu kullanıcı yasaklı listesinde bulunamadı.", ephemeral=True)
+    except discord.HTTPException:
+        await respond(interaction, "Unban işlemi başarısız.", ephemeral=True)
 
 
 @bot.tree.command(name="kick", description="Üyeyi sunucudan atar.")
@@ -628,7 +1036,7 @@ async def kick(interaction, member: discord.Member, sebep: str = "Belirtilmedi")
     try:
         await member.kick(reason=sebep)
         await respond(interaction, f"👢 {member} sunucudan çıkarıldı.")
-        await log_action(interaction.guild, "KICK", f"{member} • {sebep}")
+        await log_action(interaction.guild, "KICK", f"{member} • {sebep}", color=RED)
     except discord.HTTPException:
         await respond(interaction, "Kick başarısız.", ephemeral=True)
 
@@ -641,9 +1049,9 @@ async def timeout(interaction, member: discord.Member, dakika: app_commands.Rang
     if error:
         return await respond(interaction, error, ephemeral=True)
     try:
-        await member.timeout(dt.timedelta(minutes= dakika), reason=sebep)
+        await member.timeout(dt.timedelta(minutes=dakika), reason=sebep)
         await respond(interaction, f"⏱️ {member.mention} {dakika} dakika timeout aldı.")
-        await log_action(interaction.guild, "TIMEOUT", f"{member} • {dakika} dakika • {sebep}")
+        await log_action(interaction.guild, "TIMEOUT", f"{member} • {dakika} dakika • {sebep}", color=GOLD)
     except discord.HTTPException:
         await respond(interaction, "Timeout başarısız.", ephemeral=True)
 
@@ -658,7 +1066,7 @@ async def untimeout(interaction, member: discord.Member):
     try:
         await member.timeout(None)
         await respond(interaction, f"✅ {member.mention} timeout kaldırıldı.")
-        await log_action(interaction.guild, "UNTIMEOUT", str(member))
+        await log_action(interaction.guild, "UNTIMEOUT", str(member), color=GREEN)
     except discord.HTTPException:
         await respond(interaction, "İşlem başarısız.", ephemeral=True)
 
@@ -674,6 +1082,23 @@ async def purge(interaction, miktar: app_commands.Range[int, 1, 100]):
         await log_action(interaction.guild, "PURGE", f"{interaction.user} {len(deleted)} mesaj sildi.")
     except discord.HTTPException:
         await interaction.followup.send("Mesajlar temizlenemedi.", ephemeral=True)
+
+
+@bot.tree.command(name="nuke", description="Bulunduğun kanalı siler ve aynı ayarlarla yeniden oluşturur.")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.guild_only()
+async def nuke(interaction):
+    channel = interaction.channel
+    pos = channel.position
+    await respond(interaction, "💥 Kanal sıfırlanıyor...", ephemeral=True)
+    try:
+        new_channel = await channel.clone(reason=f"Nuke: {interaction.user}")
+        await new_channel.edit(position=pos)
+        await channel.delete(reason=f"Nuke: {interaction.user}")
+        await new_channel.send(embed=make_embed("KANAL SIFIRLANDI", f"💥 Bu kanal {interaction.user.mention} tarafından sıfırlandı.", color=RED))
+        await log_action(interaction.guild, "CHANNEL NUKE", f"{new_channel.name} sıfırlandı • Yetkili: {interaction.user}", color=RED)
+    except discord.HTTPException:
+        pass
 
 
 @bot.tree.command(name="slowmode", description="Yavaş modu ayarlar.")
@@ -693,7 +1118,7 @@ async def slowmode(interaction, saniye: app_commands.Range[int, 0, 21600]):
 async def lock(interaction):
     await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=False)
     await respond(interaction, "🔒 Kanal kilitlendi.")
-    await log_action(interaction.guild, "CHANNEL LOCK", str(interaction.channel))
+    await log_action(interaction.guild, "CHANNEL LOCK", str(interaction.channel), color=GOLD)
 
 
 @bot.tree.command(name="unlock", description="Kanalı açar.")
@@ -702,7 +1127,7 @@ async def lock(interaction):
 async def unlock(interaction):
     await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=None)
     await respond(interaction, "🔓 Kanal açıldı.")
-    await log_action(interaction.guild, "CHANNEL UNLOCK", str(interaction.channel))
+    await log_action(interaction.guild, "CHANNEL UNLOCK", str(interaction.channel), color=GREEN)
 
 
 # ================= WARNINGS =================
@@ -719,8 +1144,9 @@ async def uyar(interaction, member: discord.Member, sebep: str):
         (interaction.guild.id, member.id, interaction.user.id, sebep, utcnow().isoformat())
     )
     db.commit()
-    await respond(interaction, f"⚠️ {member.mention} uyarıldı.")
-    await log_action(interaction.guild, "WARNING", f"{member} • {sebep}")
+    count = db.execute("SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?", (interaction.guild.id, member.id)).fetchone()[0]
+    await respond(interaction, f"⚠️ {member.mention} uyarıldı. (Toplam uyarı: **{count}**)")
+    await log_action(interaction.guild, "WARNING", f"{member} • {sebep}", color=GOLD)
 
 
 @bot.tree.command(name="uyarilar", description="Üyenin son uyarılarını gösterir.")
@@ -740,7 +1166,7 @@ async def uyarilar(interaction, member: discord.Member):
     await respond(interaction, embed=make_embed("WARNINGS", "\n".join(lines)), ephemeral=True)
 
 
-@bot.tree.command(name="uyarisil", description="Uyarıyı siler.")
+@bot.tree.command(name="uyarisil", description="Tek bir uyarıyı ID ile siler.")
 @app_commands.checks.has_permissions(moderate_members=True)
 @app_commands.guild_only()
 async def uyarisil(interaction, uyari_id: int):
@@ -750,6 +1176,18 @@ async def uyarisil(interaction, uyari_id: int):
     )
     db.commit()
     await respond(interaction, "🗑️ Uyarı silindi." if cur.rowcount else "Uyarı bulunamadı.", ephemeral=True)
+
+
+@bot.tree.command(name="uyaritemizle", description="Üyenin tüm uyarılarını sıfırlar.")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+async def uyaritemizle(interaction, member: discord.Member):
+    cur = db.execute(
+        "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
+        (interaction.guild.id, member.id)
+    )
+    db.commit()
+    await respond(interaction, f"🧹 {member.mention} adlı üyenin **{cur.rowcount}** uyarısı temizlendi.", ephemeral=True)
 
 
 # ================= SERVER TOOLS =================
@@ -847,9 +1285,11 @@ async def sunucu(interaction):
 @bot.tree.command(name="kullanici", description="Kullanıcı bilgilerini gösterir.")
 async def kullanici(interaction, member: Optional[discord.Member] = None):
     m = member or interaction.user
+    joined = discord.utils.format_dt(m.joined_at, 'R') if isinstance(m, discord.Member) and m.joined_at else "Bilinmiyor"
     desc = (
         f"**Kullanıcı:** {m}\n**ID:** `{m.id}`\n**Bot:** {'Evet' if m.bot else 'Hayır'}\n"
-        f"**Oluşturulma:** {discord.utils.format_dt(m.created_at, 'F')}"
+        f"**Hesap Oluşturma:** {discord.utils.format_dt(m.created_at, 'F')}\n"
+        f"**Sunucuya Katılım:** {joined}"
     )
     await respond(interaction, embed=make_embed("USER INFORMATION", desc), ephemeral=True)
 
@@ -899,18 +1339,19 @@ async def anket(interaction, soru: str, secenek1: str, secenek2: str):
     await msg.add_reaction("🅱️")
 
 
-@bot.tree.command(name="yardim", description="Komut kategorilerini gösterir.")
+@bot.tree.command(name="yardim", description="Tüm komut kategorilerini gösterir.")
 async def yardim(interaction):
     categories = {
-        "🛡️ Koruma": "/guard, /guardekle, /guardcikar, /antispam, /antilink",
-        "🔨 Moderasyon": "/ban, /kick, /timeout, /untimeout, /purge, /uyar, /uyarilar, /uyarisil",
-        "🎫 Destek": "/ticketpanel",
-        "⚙️ Sunucu": "/logkanal, /duyuru, /hosgeldin, /rolver, /rolal, /lock, /unlock, /slowmode",
-        "📊 Bilgi": "/ping, /botinfo, /sunucu, /kullanici, /avatar, /istatistik",
-        "🎲 Eğlence": "/zar, /yazitura, /rastgele, /8ball, /anket",
-        "⏰ Araçlar": "/hatirlat"
+        "🛡️ Koruma & Guard": "`/guard`, `/guardekle`, `/guardcikar`, `/antispam`, `/antilink`",
+        "🔨 Moderasyon": "`/ban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/purge`, `/nuke`, `/uyar`, `/uyarilar`, `/uyarisil`, `/uyaritemizle`",
+        "💰 Ekonomi": "`/bakiye`, `/gunluk`, `/calis`, `/gonder`, `/zenginler`",
+        "📈 Seviye": "`/seviye`, `/siralama`",
+        "🎫 Destek & Rol Paneli": "`/ticketpanel`, `/rolpanel`",
+        "⚙️ Sunucu": "`/logkanal`, `/duyuru`, `/hosgeldin`, `/otorol`, `/rolver`, `/rolal`, `/lock`, `/unlock`, `/slowmode`",
+        "🎉 Eğlence & Çekiliş": "`/cekilis`, `/anket`, `/zar`, `/yazitura`, `/rastgele`, `/8ball`",
+        "📊 Bilgi & Araçlar": "`/ping`, `/botinfo`, `/sunucu`, `/kullanici`, `/avatar`, `/istatistik`, `/hatirlat`"
     }
-    e = make_embed("KOMUT MERKEZİ", "\n\n".join(f"**{k}**\n{v}" for k, v in categories.items()))
+    e = make_embed("KRYZETH KOMUT MERKEZİ • V6.0", "\n\n".join(f"**{k}**\n{v}" for k, v in categories.items()))
     await respond(interaction, embed=e, ephemeral=True)
 
 
@@ -931,7 +1372,8 @@ async def istatistik(interaction):
         f"**Slash komutları:** {len(bot.tree.get_commands())}\n"
         f"**Uyarılar:** {db.execute('SELECT COUNT(*) FROM warnings').fetchone()[0]}\n"
         f"**Hatırlatmalar:** {db.execute('SELECT COUNT(*) FROM reminders').fetchone()[0]}\n"
-        f"**Açık ticket:** {db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0]}"
+        f"**Açık ticket:** {db.execute('SELECT COUNT(*) FROM tickets').fetchone()[0]}\n"
+        f"**Kayıtlı ekonomi hesabı:** {db.execute('SELECT COUNT(*) FROM economy').fetchone()[0]}"
     )
     await respond(interaction, embed=make_embed("STATISTICS", desc), ephemeral=True)
 

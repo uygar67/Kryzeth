@@ -1,4 +1,5 @@
 # Kryzeth
+original invite link: https://discord.com/oauth2/authorize?client_id=1547345155684573285
 A powerful multifunctional Discord bot built with Python, featuring moderation, server management, security and automation systems.
 ◆ Kryzeth System
 
